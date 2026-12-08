@@ -1,0 +1,27 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+
+# Runtime secrets, configs & issued certificates
+config.json
+deploy.json
+cf_token.txt
+renew.cmd
+*.log
+*.bak-*
+out/
+deploy/
+*.key
+*.crt
+*.csr
+*.pfx
+*.p12
+*.pem
+*.der
+
+# Keep public test fixtures
+!fx/fixture-cert.pem
+!fx/fixture-cert.der
+!fx/fixture-rsa-key.pem
