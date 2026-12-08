@@ -35,6 +35,7 @@ import os
 import re
 import shlex
 import socket
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -47,8 +48,6 @@ try:
     from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa
     from cryptography.hazmat.primitives.serialization import pkcs12
     from cryptography.x509.oid import NameOID
-    from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa
-    from cryptography.hazmat.primitives.serialization import pkcs12
 except ImportError:
     sys.stderr.write("需要 cryptography 模組:  python -m pip install cryptography\n")
     sys.exit(2)
@@ -130,6 +129,12 @@ def hint_for(text):
 class Http:
     def __init__(self, timeout=40):
         self.timeout = timeout
+        self.ssl_context = None
+
+    def set_ca_bundle(self, ca_path):
+        if not os.path.isfile(ca_path):
+            die(f"找不到 --ca-bundle 檔案: {ca_path}")
+        self.ssl_context = ssl.create_default_context(cafile=ca_path)
 
     def request(self, url, method="GET", body=None, headers=None,
                 headers_only=False, timeout=None, retries=3):
@@ -156,7 +161,12 @@ class Http:
             raise RuntimeError(f"不支援的 URL: {url}")
         hostport, _, path = rest.partition("/")
         host, _, port = hostport.partition(":")
-        conn = factory(host, int(port or default_port), timeout=timeout or self.timeout)
+        if factory is http.client.HTTPSConnection and self.ssl_context is not None:
+            conn = factory(host, int(port or default_port),
+                           timeout=timeout or self.timeout,
+                           context=self.ssl_context)
+        else:
+            conn = factory(host, int(port or default_port), timeout=timeout or self.timeout)
         hdr = {"User-Agent": USER_AGENT, "Accept": "application/json"}
         if headers:
             hdr.update(headers)
@@ -1473,12 +1483,16 @@ def build_parser():
                    help="剩餘天數少於此值才續（預設 30；90 天憑證約 1/3）")
     p.add_argument("--force", action="store_true",
                    help="無視窗口強制重簽（會消耗 CA 限流，別反覆跑）")
+    p.add_argument("--ca-bundle",
+                   help="自訂 CA 根憑證 PEM 路徑（企業內網有自簽 Root CA / SSL Proxy 時使用）")
     p.add_argument("--self-test", action="store_true")
     return p
 
 
 def main():
     args = build_parser().parse_args()
+    if args.ca_bundle:
+        HTTP.set_ca_bundle(args.ca_bundle)
     if args.skip_dns_wait:
         args.dns_propagate = 0
     if args.self_test:
