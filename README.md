@@ -1,18 +1,19 @@
 # 🔐 Sectigo CaaS Kit (`sectigo-caas-kit`)
 
-**Zero-Dependency Python ACME v2 + EAB Certificate Automation Kit for Sectigo CaaS & Commercial ACME CAs (Cloudflare DNS-01 / CNAME / HTTP-01 → NGINX / IIS / Apache Auto-Deploy)**
+**Lightweight Python ACME v2 + EAB Certificate Automation Kit for Sectigo CaaS & Commercial ACME CAs (Cloudflare DNS-01 / CNAME / HTTP-01 → NGINX / IIS / Apache Auto-Deploy)**
 
-純 Python 標準庫（**免 `pip install`**）打造的企業級 **Sectigo CaaS / 通用 ACME v2 + EAB 憑證自動化工具組**。雙擊 `setup.bat` 跟著 7 步互動精靈，即可完成 **自動簽發、自動續約、自動部署（NGINX / IIS / Apache）與 Windows 每日排程**，從容應對 200 天／90 天／47 天短效期憑證時代。
+極簡 Python 打造的企業級 **Sectigo CaaS / 通用 ACME v2 + EAB 憑證自動化工具組**。雙擊 `setup.bat` 跟著 7 步互動精靈，即可完成 **自動簽發（支援 ECDSA P-256/384、RSA 3072/4096/2048）、自動續約、自動部署（NGINX / IIS / Apache）與 Windows 每日排程**，從容應對 200 天／90 天／47 天短效期憑證時代。
 
 ---
 
 ## ✨ 核心特色 (Features)
 
-- **🚀 零第三方依賴**：全部核心腳本僅使用 Python 3 標準庫（搭配系統 OpenSSL），不需安裝複雜套件或環境。
+- **🚀 極簡依賴**：僅需 `cryptography` 單一密碼學套件（`cf-dns.py`、`deploy-certs.py`、`setup-wizard.py` 皆純 Python 標準庫）。
 - **🔑 專為商用 ACME + EAB 調校**：針對 **Sectigo CaaS** 實測驗證 EAB 規範（支援標準 RFC 8555 JWK EAB、無 nonce 內層、URL/KID 嚴格驗證），同時相容 ZeroSSL、DigiCert、Google Trust Services 與 Let's Encrypt。
+- **🛡️ 彈性私鑰規格**：支援自選 **`ECDSA P-256` / `ECDSA P-384` / `RSA 3072` / `RSA 4096` / `RSA 2048`**（RSA 預設升級至 NIST 128-bit `3072`）。
 - **🧙‍♂️ 7 步雙擊設定精靈 (`setup.bat` / `setup-wizard.py`)**：
-  1. 工作目錄設定（EAB 密鑰安全落地於 `config.json`，不暴露於排程命令列）
-  2. 網域清單設定（支援單網域、多網域與萬用字元 `*.example.com`）
+  1. 工作目錄設定（預設自動建於專案同層 `acme_work\`，不綁死特定磁碟機；EAB 密鑰安全落地於 `config.json`）
+  2. 網域清單與私鑰規格選擇（支援單網域、多網域與萬用字元 `*.example.com`）
   3. Sectigo CaaS EAB Key ID / HMAC Key 與 ACME Server URL
   4. 驗證方式選擇：**DNS-01**（支援 Wildcard）或 **HTTP-01**（Webroot）
   5. DNS 自動寫入：內建 **Cloudflare API (`cf-dns.py`)**（支援同網域 Wildcard＋裸域多筆 TXT 並存不互蓋）、**CNAME 委派即時生效檢查**、自訂 CLI、Webhook 或手動模式
@@ -44,8 +45,8 @@ flowchart LR
 ## ⚡ 快速開始 (Quick Start)
 
 ### 1. 環境需求
-- Python 3.8+（不需 `pip install` 任何第三方套件）
-- 系統已安裝 `openssl`（供金鑰／CSR／PFX 轉換與驗章）
+- Python 3.8+
+- `pip install cryptography`（僅 `get-cert.py` 簽章與 CSR/PFX 產生使用）
 
 ### 2. 10 秒離線自測（免 CA 帳號即可驗證）
 ```bash

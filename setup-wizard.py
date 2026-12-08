@@ -151,14 +151,23 @@ def main():
 
     # ---- 1. 工作目錄 ----
     print("\n[1/7] 工作目錄（放密鑰、憑證、設定、紀錄）")
-    workdir = os.path.abspath(ask("工作目錄路徑", default=r"D:\acme"))
+    default_workdir = os.path.join(HERE, "acme_work")
+    workdir = os.path.abspath(ask("工作目錄路徑", default=default_workdir))
     os.makedirs(workdir, exist_ok=True)
 
-    # ---- 2. 域名 ----
-    print("\n[2/7] 要簽發的域名（FQDN）")
+    # ---- 2. 域名與金鑰演算法 ----
+    print("\n[2/7] 要簽發的域名（FQDN）與私鑰規格")
     print("      多張用逗號分隔；萬用字元寫 *.example.com（強制走 DNS-01）")
     dom_raw = ask("域名", validator=v_domain_list)
     domains = [p for p in re.split(r"[,;\s]+", dom_raw) if p]
+    kt_choice = ask_choice("憑證私鑰演算法（搭配 PQC Nginx 建議 ECDSA 或 RSA 3072+）", [
+        ("1", "ECDSA P-256（ec256，效能最佳、現代系統首選）"),
+        ("2", "ECDSA P-384（ec384，高強度橢圓曲線）"),
+        ("3", "RSA 3072（rsa3072，NIST 128-bit 標準、AWS/IIS/Sectigo 全相容）"),
+        ("4", "RSA 4096（rsa4096，最高強度 RSA）"),
+        ("5", "RSA 2048（rsa2048，僅限極舊設備相容）"),
+    ])
+    key_type = {"1": "ec256", "2": "ec384", "3": "rsa3072", "4": "rsa4096", "5": "rsa2048"}[kt_choice]
 
     # ---- 3. EAB 機密 ----
     print("\n[3/7] Sectigo CaaS 的 EAB 憑證（向 Sectigo 業務/presale 取得的兩組金鑰）")
@@ -292,7 +301,8 @@ def main():
     print(f"      config.json -> {cfg_path}")
 
     cmd = [sys.executable, os.path.join(HERE, "get-cert.py"),
-           "--dir", workdir, "--challenge", "dns-01" if use_dns else "http-01"]
+           "--dir", workdir, "--key-type", key_type,
+           "--challenge", "dns-01" if use_dns else "http-01"]
     for d in domains:
         cmd += ["--domain", d]
     if cname_target:
@@ -324,7 +334,7 @@ def main():
 
     if ask_yn("現在立即簽第一張憑證？", default=True):
         issue_cmd = [sys.executable, os.path.join(HERE, "get-cert.py"),
-                     "--dir", workdir, "--challenge",
+                     "--dir", workdir, "--key-type", key_type, "--challenge",
                      "dns-01" if use_dns else "http-01", "--force"]
         for d in domains:
             issue_cmd += ["--domain", d]

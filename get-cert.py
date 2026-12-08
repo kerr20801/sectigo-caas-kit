@@ -604,9 +604,16 @@ class Acme:
                     key = serialization.load_pem_private_key(fh.read(), password=None)
                 log(f"沿用既有域名私鑰 {key_path}")
             else:
-                if args.key_type == "rsa":
+                kt = args.key_type.lower()
+                if kt == "rsa2048":
                     key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-                else:
+                elif kt in ("rsa", "rsa3072"):
+                    key = rsa.generate_private_key(public_exponent=65537, key_size=3072)
+                elif kt == "rsa4096":
+                    key = rsa.generate_private_key(public_exponent=65537, key_size=4096)
+                elif kt == "ec384":
+                    key = ec.generate_private_key(ec.SECP384R1())
+                else:  # ecc / ec256
                     key = ec.generate_private_key(ec.SECP256R1())
                 os.makedirs(outdir, exist_ok=True)
                 with open(key_path, "wb") as fh:
@@ -1447,8 +1454,10 @@ def build_parser():
                    help="寫入 TXT 後等待生效秒數，0 = 跳過")
     p.add_argument("--no-dns-wait", action="store_true", dest="skip_dns_wait")
     p.add_argument("--keep-txt", action="store_true", help="驗證後不清 TXT")
-    p.add_argument("--key-type", choices=["ecc", "rsa"], default="ecc",
-                   help="域名私鑰類型；要給很舊的設備吃就選 rsa")
+    p.add_argument("--key-type",
+                   choices=["ec256", "ec384", "rsa3072", "rsa4096", "rsa2048", "ecc", "rsa"],
+                   default="ec256",
+                   help="域名私鑰類型（預設 ec256；RSA 建議 rsa3072 或 rsa4096，舊設備才用 rsa2048）")
     p.add_argument("--account-key-type", choices=["ecc", "rsa"], default="ecc")
     p.add_argument("--csr-file", help="用外部 CSR（PEM 或 DER）")
     p.add_argument("--private-key", help="搭配 --csr-file 記錄對應私鑰位置")

@@ -13,6 +13,7 @@ renew.cmd
 *.bak-*
 out/
 deploy/
+acme_work/
 *.key
 *.crt
 *.csr
