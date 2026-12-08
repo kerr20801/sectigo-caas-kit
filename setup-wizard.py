@@ -2,10 +2,12 @@
 """ACME 憑證一鍵設定精靈（Sectigo CaaS / 通用 ACME CA）
 ==========================================================
 像安裝程式一樣逐題回答，最後自動完成：
-  - 寫 <工作目錄>/config.json（EAB 密鑰落地，排程命令列看不到）
-  - 産生 <工作目錄>/renew.cmd（完整續約指令，排程只執行這個檔）
+  - 寫 <工作目錄>/config.json（EAB 密鑰、PFX 密碼、通知設定都在這，不出現在命令列；
+    工作目錄與機密檔會限制成只有 SYSTEM／管理員／目前使用者可讀）
+  - 産生 <工作目錄>/renew.cmd（續約 → 部署，排程只執行這個檔）
   - 可選：立即簽第一張憑證
-  - 可選：註冊 Windows 工作排程（每天自動續約）
+  - 可選：註冊 Windows 工作排程（每天自動續約，以 SYSTEM 身分執行，不必有人登入）
+  - 可選：失敗通知（Telegram / Webhook）
 
 用法：雙擊 setup.bat，或 python setup-wizard.py
 
@@ -13,10 +15,12 @@
 這无法取消；但 CNAME 委派可以把每次續約的 DNS 動作固定到一個委派目標，
 搭配指令/webhook 寫入後，日常完全零人工。
 """
+import getpass
 import importlib.util
 import json
 import os
 import re
+import secrets
 import subprocess
 import sys
 
@@ -136,6 +140,65 @@ def verify_cname(name, expected, retries=5):
     return False
 
 
+CREATED = []          # 這次精靈新建的檔案；Ctrl-C 時清掉，不留半成品（含 Token）
+CREATED_DIRS = []
+
+
+def track(path):
+    CREATED.append(path)
+    return path
+
+
+def secret_input(prompt):
+    """機密輸入不回顯；沒有終端機（getpass 失敗）時退回一般輸入。"""
+    try:
+        s = getpass.getpass(f"  {prompt}（輸入時不顯示）: ").strip()
+    except Exception:
+        s = input(f"  {prompt}: ").strip()
+    if not s:
+        print("    !! 不可留空")
+        return secret_input(prompt)
+    return s
+
+
+def lock_path(path, is_dir=False):
+    """限制成只有 SYSTEM / 管理員 / 目前使用者可存取。Windows 用 icacls（SID，與語系無關）。"""
+    try:
+        if os.name == "nt":
+            perm = "(OI)(CI)F" if is_dir else "F"
+            cmd = ["icacls", path, "/inheritance:r",
+                   "/grant:r", "*S-1-5-18:" + perm, "/grant:r", "*S-1-5-32-544:" + perm]
+            user = os.environ.get("USERNAME")
+            if user:
+                cmd += ["/grant:r", f"{user}:{perm}"]
+            subprocess.run(cmd, capture_output=True, text=True, check=True)
+        else:
+            os.chmod(path, 0o700 if is_dir else 0o600)
+    except Exception as exc:
+        print(f"    !! 無法限制 {path} 的存取權限（{type(exc).__name__}）；"
+              "請手動設定只有管理員可讀")
+
+
+def write_private(path, text, encoding="utf-8"):
+    """機密檔：建立時即 0600，再補 Windows ACL。"""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding=encoding, newline="") as fh:
+        fh.write(text)
+    lock_path(path)
+    track(path)
+
+
+def cq(arg):
+    """組 .cmd 用的單一參數：含空白或 cmd 特殊字元就整個加雙引號。"""
+    if arg and not re.search(r'[\s&|^<>()!"]', arg):
+        return arg
+    return '"' + arg.replace('"', '\\"') + '"'
+
+
+def cmdline(args):
+    return " ".join(cq(a) for a in args)
+
+
 def batch_escape(s):
     """字串放進 .cmd 檔時，% 要寫成 %%（否則被當變數展開）。"""
     return s.replace("%", "%%")
@@ -153,7 +216,11 @@ def main():
     print("\n[1/7] 工作目錄（放密鑰、憑證、設定、紀錄）")
     default_workdir = os.path.join(HERE, "acme_work")
     workdir = os.path.abspath(ask("工作目錄路徑", default=default_workdir))
-    os.makedirs(workdir, exist_ok=True)
+    if not os.path.isdir(workdir):
+        os.makedirs(workdir, exist_ok=True)
+        CREATED_DIRS.append(workdir)
+    lock_path(workdir, is_dir=True)
+    print(f"      已限制 {workdir} 只有 SYSTEM／管理員／目前使用者可存取")
 
     # ---- 2. 域名與金鑰演算法 ----
     print("\n[2/7] 要簽發的域名（FQDN）與私鑰規格")
@@ -173,7 +240,7 @@ def main():
     print("\n[3/7] Sectigo CaaS 的 EAB 憑證（向 Sectigo 業務/presale 取得的兩組金鑰）")
     print(f"      會寫進 {os.path.join(workdir, 'config.json')}，排程命令列看不到")
     kid = ask("EAB Key ID")
-    hk = ask("EAB HMAC Key")
+    hk = secret_input("EAB HMAC Key")
     mail = ask("通知 email", allow_empty=True)
     server = ask("ACME server URL", default="https://acme.sectigo.com/v2/DV",
                  validator=v_url)
@@ -221,10 +288,9 @@ def main():
             zone = ask("Cloudflare zone（頂層域名，例：example.com）", validator=v_host)
             print("\n      Token 申請：Dashboard -> 右上頭像 -> API Tokens -> Create Token")
             print("      用模板「Edit and view DNS zones」即可（或自訂：Zone/DNS/Edit）")
-            token = ask("Cloudflare API Token")
+            token = secret_input("Cloudflare API Token")
             tok_path = os.path.join(workdir, "cf_token.txt")
-            with open(tok_path, "w", encoding="ascii") as fh:
-                fh.write(token.strip() + "\n")
+            write_private(tok_path, token.strip() + "\n", encoding="ascii")
             dns_cmd = (f'"{sys.executable}" "{os.path.join(HERE, "cf-dns.py")}"'
                        f' --token-file "{tok_path}" --zone {zone} %a %d %v %t')
             print(f"      Token -> {tok_path}（不进命令列）  dns-cmd 已自動設定")
@@ -262,15 +328,17 @@ def main():
 
     # ---- 6. 部署目標 ----
     print("\n[6/7] 部署目標（簽好/續約後自動放到哪裡）")
-    pfx_pass = ask("PFX 密碼（IIS 匯入要用；自定一組，存在 deploy.json）")
     tmode = ask_choice("部署到",
         [("1", "NGINX（自動改寫 nginx.conf 憑證路徑 + reload）"),
          ("2", "IIS（Import-PfxCertificate 匯入；可順手綁定站台 443）"),
          ("3", "Apache（自動改寫 httpd.conf + restart）"),
          ("4", "暫不部署（只簽發；檔案集中在 <工作目錄>\\deploy\\）")])
     deploy_cfg = {"target": {"1": "nginx", "2": "iis",
-                             "3": "apache", "4": "none"}[tmode],
-                  "pfx_pass": pfx_pass}
+                             "3": "apache", "4": "none"}[tmode]}
+    # IIS / 僅匯出 需要 PFX：密碼自動產生（隨機、不含 cmd 特殊字元），只存在受限的 config.json
+    pfx_pass = secrets.token_urlsafe(18) if tmode in ("2", "4") else ""
+    if pfx_pass:
+        print("      PFX 密碼已自動產生並存入 config.json（pfx_pass），不會出現在命令列")
     if tmode == "1":
         deploy_cfg["nginx_exe"] = ask("nginx.exe 完整路徑（留空＝只改 conf 不重載）",
                                       allow_empty=True)
@@ -284,9 +352,19 @@ def main():
                                        allow_empty=True)
         deploy_cfg["apache_conf"] = ask("httpd.conf 完整路徑", allow_empty=True)
     dpath = os.path.join(workdir, "deploy.json")
-    with open(dpath, "w", encoding="utf-8") as fh:
-        json.dump(deploy_cfg, fh, ensure_ascii=False, indent=2)
+    write_private(dpath, json.dumps(deploy_cfg, ensure_ascii=False, indent=2))
     print(f"      deploy.json -> {dpath}")
+
+    # ---- 失敗通知（可選）----
+    notify_cfg = {}
+    print("\n  失敗通知：續約或部署失敗時主動通知你（強烈建議；否則憑證過期前沒人知道）")
+    nm = ask_choice("通知方式", [("1", "Telegram bot"), ("2", "Webhook（POST JSON）"),
+                                 ("3", "暫不設定（只寫 renew.log）")])
+    if nm == "1":
+        notify_cfg["notify_telegram_token"] = secret_input("Telegram bot token")
+        notify_cfg["notify_telegram_chat"] = ask("Telegram chat id")
+    elif nm == "2":
+        notify_cfg["notify_webhook"] = ask("Webhook URL", validator=v_url)
 
     # ---- 7. 落地 ----
     print("\n[7/7] 寫入設定並完成安裝")
@@ -296,9 +374,16 @@ def main():
         cfg["email"] = mail
     if cname_target:
         cfg["dns_cname_target"] = cname_target
-    with open(cfg_path, "w", encoding="utf-8") as fh:
-        json.dump(cfg, fh, ensure_ascii=False, indent=2)
+    if pfx_pass:
+        cfg["pfx_pass"] = pfx_pass
+    cfg.update(notify_cfg)
+    write_private(cfg_path, json.dumps(cfg, ensure_ascii=False, indent=2))
     print(f"      config.json -> {cfg_path}")
+    if notify_cfg:
+        sys.path.insert(0, HERE)
+        import notify
+        print("      通知測試：" + ("已送出，請確認收到" if notify.send(workdir, "憑證自動化設定完成（測試通知）")
+                                  else "!! 送出失敗，請檢查 token / URL（之後可用 notify.py --test）"))
 
     cmd = [sys.executable, os.path.join(HERE, "get-cert.py"),
            "--dir", workdir, "--key-type", key_type,
@@ -313,23 +398,22 @@ def main():
         cmd += ["--dns-webhook", dns_webhook]
     if webroot:
         cmd += ["--webroot", webroot]
-    if pfx_pass:
-        cmd += ["--pfx-pass", pfx_pass]
-    # list2cmdline 會處理內嵌引號（dns-cmd 模板本身帶引號時才不会拆爛）
-    full_cmd = subprocess.list2cmdline(cmd)
+    full_cmd = cmdline(cmd)      # PFX 密碼由 config.json 讀，不放命令列
 
     renew_path = os.path.join(workdir, "renew.cmd")
-    with open(renew_path, "w", encoding="utf-8") as fh:
-        fh.write("@echo off\r\n")
-        fh.write("chcp 65001 >nul\r\n")
-        fh.write("set PYTHONIOENCODING=utf-8\r\n")
-        fh.write(f'cd /d "{workdir}"\r\n')
-        fh.write(batch_escape(full_cmd + " --renew-all --renew-days 30")
-                 + " >> renew.log 2>&1\r\n")
-        if deploy_cfg["target"] != "none":
-            fh.write(batch_escape(subprocess.list2cmdline(
-                [sys.executable, os.path.join(HERE, "deploy-certs.py"),
-                 "--dir", workdir])) + " >> deploy.log 2>&1\r\n")
+    lines = ["@echo off", "chcp 65001 >nul", "set PYTHONIOENCODING=utf-8", "set RC=0",
+             f'cd /d "{workdir}"',
+             batch_escape(full_cmd + " --renew-all --renew-days 30") + " >> renew.log 2>&1",
+             "if errorlevel 1 set RC=1"]
+    if deploy_cfg["target"] != "none":
+        # 部署器自己比對指紋：憑證沒換新就什麼都不做（不會每天 reload / 重啟）
+        lines += [batch_escape(cmdline([sys.executable, os.path.join(HERE, "deploy-certs.py"),
+                                        "--dir", workdir])) + " >> deploy.log 2>&1",
+                  "if errorlevel 1 set RC=1"]
+    lines.append("exit /b %RC%")
+    with open(renew_path, "w", encoding="utf-8", newline="") as fh:
+        fh.write("\r\n".join(lines) + "\r\n")
+    track(renew_path)
     print(f"      renew.cmd   -> {renew_path}")
 
     if ask_yn("現在立即簽第一張憑證？", default=True):
@@ -346,8 +430,6 @@ def main():
             issue_cmd += ["--dns-webhook", dns_webhook]
         if webroot:
             issue_cmd += ["--webroot", webroot]
-        if pfx_pass:
-            issue_cmd += ["--pfx-pass", pfx_pass]
         r = subprocess.run(issue_cmd)
         if r.returncode == 0:
             print("      第一張憑證簽發完成！")
@@ -366,15 +448,17 @@ def main():
             if not ask_yn("確定建立？", default=False):
                 raise SystemExit(0)
         tn = "ACME-Cert-Renew"
+        # SYSTEM 身分：沒人登入也會跑，並且有權限匯入憑證庫／重載服務
         r = subprocess.run(["schtasks", "/create", "/tn", tn, "/sc", "daily",
-                            "/st", "03:30", "/tr", f'"{renew_path}"', "/f"],
+                            "/st", "03:30", "/ru", "SYSTEM", "/rl", "HIGHEST",
+                            "/tr", f'"{renew_path}"', "/f"],
                            capture_output=True, text=True)
         if r.returncode == 0:
             print(f"      排程已建立：{tn}（工作管理員 -> 工作排程器程式庫 可看）")
             print(f"      手動測試： schtasks /run /tn {tn}")
         else:
             print("      !! 排程建立失敗，請以系統管理員身份手動執行:")
-            print(f'         schtasks /create /tn {tn} /sc daily /st 03:30 '
+            print(f'         schtasks /create /tn {tn} /sc daily /st 03:30 /ru SYSTEM /rl HIGHEST '
                   f'/tr "{renew_path}" /f')
 
     print("\n" + "=" * 62)
@@ -389,5 +473,27 @@ def main():
     print("=" * 62)
 
 
+def _cleanup():
+    for pth in CREATED:
+        try:
+            os.remove(pth)
+        except OSError:
+            pass
+    for d in CREATED_DIRS:
+        try:
+            os.rmdir(d)          # 只在空的時候才會成功；不會動到使用者原有內容
+        except OSError:
+            pass
+
+
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except KeyboardInterrupt:
+        _cleanup()
+        print("\n已中止；這次精靈建立的檔案（含 Token / 設定）已清除。")
+        sys.exit(130)
+    except SystemExit as exc:
+        if exc.code not in (0, None):        # 中途放棄（EOF、選擇不繼續…）也不留半成品
+            _cleanup()
+        raise

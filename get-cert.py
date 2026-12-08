@@ -33,7 +33,6 @@ import http.client
 import json
 import os
 import re
-import shlex
 import socket
 import ssl
 import subprocess
@@ -112,6 +111,27 @@ def warn(msg):
 def die(msg, code=1):
     print(f"[{now()}] XX {msg}", flush=True)
     sys.exit(code)
+
+
+def write_secret(path, data: bytes):
+    """寫機密檔（私鑰/PFX/帳號金鑰）：建立時就是 0600，不會有「先 644 再 chmod」的空窗。"""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "wb") as fh:
+        fh.write(data)
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
+def notify_fail(args, text):
+    """失敗通知（<dir>/config.json 的 notify_* 設定；沒設定就什麼都不做；從不丟例外）。"""
+    try:
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import notify
+        notify.send(args.dir, text)
+    except Exception:
+        pass
 
 
 def fingerprint(der: bytes) -> str:
@@ -231,6 +251,8 @@ def load_config(args):
     args.dns_cname_target = (args.dns_cname_target
                              or os.environ.get("ACME_DNS_CNAME_TARGET")
                              or cfg.get("dns_cname_target") or "")
+    args.pfx_pass = (args.pfx_pass or os.environ.get("ACME_PFX_PASS")
+                     or cfg.get("pfx_pass") or None)
     return server, kid, hk, mail
 
 
@@ -254,14 +276,9 @@ class Account:
         else:
             key = ec.generate_private_key(ec.SECP256R1())
         os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-        with open(path, "wb") as fh:
-            fh.write(key.private_bytes(serialization.Encoding.PEM,
-                                       serialization.PrivateFormat.PKCS8,
-                                       serialization.NoEncryption()))
-        try:
-            os.chmod(path, 0o600)
-        except OSError:
-            pass
+        write_secret(path, key.private_bytes(serialization.Encoding.PEM,
+                                             serialization.PrivateFormat.PKCS8,
+                                             serialization.NoEncryption()))
         log(f"已產生帳號金鑰 {path} ({key_type})")
         return Account(key)
 
@@ -471,10 +488,10 @@ class Acme:
         if body.get("status") in ("deactivated", "revoked"):
             die(f"帳號狀態 {body.get('status')}，需向 CA 重新開帳號")
         os.makedirs(self.workdir, exist_ok=True)
-        with open(acct_file, "w", encoding="utf-8") as fh:
-            json.dump({"server": self.server, "kid": self.account.kid,
-                       "registration": body, "saved_at": now()},
-                      fh, indent=2, ensure_ascii=False)
+        write_secret(acct_file, json.dumps(
+            {"server": self.server, "kid": self.account.kid,
+             "registration": body, "saved_at": now()},
+            indent=2, ensure_ascii=False).encode("utf-8"))
 
     # ---- 簽發 ----
     def issue(self, args, domains, outdir):
@@ -625,11 +642,10 @@ class Acme:
                     key = ec.generate_private_key(ec.SECP384R1())
                 else:  # ecc / ec256
                     key = ec.generate_private_key(ec.SECP256R1())
-                os.makedirs(outdir, exist_ok=True)
-                with open(key_path, "wb") as fh:
-                    fh.write(key.private_bytes(serialization.Encoding.PEM,
-                                               serialization.PrivateFormat.PKCS8,
-                                               serialization.NoEncryption()))
+                os.makedirs(outdir, mode=0o700, exist_ok=True)
+                write_secret(key_path, key.private_bytes(serialization.Encoding.PEM,
+                                                         serialization.PrivateFormat.PKCS8,
+                                                         serialization.NoEncryption()))
                 log(f"已產生域名私鑰 {key_path} ({args.key_type})")
             csr_b64 = b64(build_csr(domains, key).public_bytes(
                 serialization.Encoding.DER))
@@ -716,8 +732,7 @@ class Acme:
                 blob = pkcs12.serialize_key_and_certificates(
                     b"sectigo", k, leaf, others,
                     serialization.BestAvailableEncryption(args.pfx_pass.encode()))
-                with open(pfx, "wb") as fh:
-                    fh.write(blob)
+                write_secret(pfx, blob)
                 meta["pfx"] = pfx
                 log(f"PFX 已匯出 {pfx}")
                 warn("PFX 密碼只是本地容器密碼，與 Sectigo 帳號無關；"
@@ -1058,35 +1073,60 @@ def renew_all(args):
     base = os.path.join(args.dir, "out")
     if not os.path.isdir(base):
         die(f"沒有 {base}，先簽一張再說")
-    found = []
+    found, rc = [], 0
     for name in sorted(os.listdir(base)):
         p = os.path.join(base, name, "issued.json")
         if os.path.isfile(p):
-            with open(p, "r", encoding="utf-8") as fh:
-                found.append((os.path.join(base, name), json.load(fh)))
+            try:
+                with open(p, "r", encoding="utf-8") as fh:
+                    found.append((os.path.join(base, name), json.load(fh)))
+            except Exception as exc:
+                rc = 1
+                warn(f"{p} 讀不了（{type(exc).__name__}），略過這一張")
+                notify_fail(args, f"憑證續約：{p} 損毀無法讀取，這張不會被續約")
     if not found:
-        die(f"{base} 下沒有任何 issued.json")
+        die(f"{base} 下沒有任何可讀的 issued.json")
 
     log(f"找到 {len(found)} 張憑證，續約窗口 = 剩餘 < {args.renew_days} 天")
-    rc = 0
-    for outdir, meta in found:
-        left = None
+
+    def days_left(m):
         try:
-            left = (datetime.strptime(meta["not_after"], "%Y-%m-%dT%H:%M:%SZ")
+            return (datetime.strptime(m["not_after"], "%Y-%m-%dT%H:%M:%SZ")
                     .replace(tzinfo=timezone.utc) - datetime.now(timezone.utc)).days
         except Exception:
-            pass
+            return None
+
+    for outdir, meta in found:
+        left = days_left(meta)
+        label = ", ".join(meta.get("domains") or [os.path.basename(outdir)])
         print(f"--- {os.path.basename(outdir)}  剩 {left} 天  "
               f"(到期 {meta.get('not_after')})")
         if left is not None and left > args.renew_days and not args.force:
             print("    尚未進入續約窗口，跳過")
             continue
+        failed = None
         try:
             run(args, domains=meta.get("domains"), reuse_outdir=outdir)
         except SystemExit as exc:
             if exc.code not in (0, None):
-                rc = 1
-                warn(f"{os.path.basename(outdir)} 續約失敗")
+                failed = f"結束碼 {exc.code}"
+        except Exception as exc:                      # 網路等非 ACME 例外，也不要中斷其他憑證
+            failed = f"{type(exc).__name__}: {exc}"
+        if failed:
+            rc = 1
+            warn(f"{os.path.basename(outdir)} 續約失敗（{failed}）")
+            notify_fail(args, f"憑證續約失敗：{label}（{failed}）。到期 {meta.get('not_after')}，"
+                              f"剩 {left} 天；詳見 renew.log")
+            continue
+        # 續約後再讀一次，確認真的有換新、而且不是快到期
+        try:
+            with open(os.path.join(outdir, "issued.json"), encoding="utf-8") as fh:
+                left2 = days_left(json.load(fh))
+        except Exception:
+            left2 = None
+        if left2 is not None and left2 < 14:
+            rc = 1
+            notify_fail(args, f"憑證 {label} 續約後仍只剩 {left2} 天，請檢查")
     return rc
 
 
@@ -1156,7 +1196,8 @@ def self_test(args):
     # ---- 測試向量 ----
     # 這些值不是手抄的：全部由 fx/ 下的 fixture 金鑰經過 openssl 獨立復核後寫入。
     # 要重產：python make-fixtures.py   （會重算並報出新的向量）
-    FIX_DIR = os.environ.get("GETCERT_FX", "D:/dev")
+    FIX_DIR = os.environ.get("GETCERT_FX") or os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), "fx")
     FIX_KEY = os.path.join(FIX_DIR, "fixture-rsa-key.pem")
     FIX_CER = os.path.join(FIX_DIR, "fixture-cert.pem")
     FIX_DER = os.path.join(FIX_DIR, "fixture-cert.der")
@@ -1471,7 +1512,8 @@ def build_parser():
     p.add_argument("--account-key-type", choices=["ecc", "rsa"], default="ecc")
     p.add_argument("--csr-file", help="用外部 CSR（PEM 或 DER）")
     p.add_argument("--private-key", help="搭配 --csr-file 記錄對應私鑰位置")
-    p.add_argument("--pfx-pass", help="額外匯出 PFX 用的密碼（僅本地容器用途）")
+    p.add_argument("--pfx-pass", help="額外匯出 PFX 用的密碼（僅本地容器用途）；"
+                        "建議改放 config.json 的 pfx_pass 或環境變數 ACME_PFX_PASS，避免出現在命令列")
     p.add_argument("--force-new-account", action="store_true")
     p.add_argument("--eab-key-base64", action="store_true",
                    help="把 EAB HMAC key 先做 base64url 解碼（certbot 作風；Sectigo 預設不用加）")
@@ -1499,7 +1541,15 @@ def main():
         return self_test(args)
     if args.renew_all:
         return renew_all(args)
-    return run(args)
+    try:
+        return run(args)
+    except SystemExit as exc:
+        if exc.code not in (0, None):
+            notify_fail(args, f"憑證簽發失敗：{', '.join(args.domain or [])}（結束碼 {exc.code}）")
+        raise
+    except Exception as exc:
+        notify_fail(args, f"憑證簽發發生例外：{type(exc).__name__}: {exc}")
+        raise
 
 
 if __name__ == "__main__":

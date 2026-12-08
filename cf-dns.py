@@ -22,6 +22,7 @@ import argparse
 import json
 import os
 import sys
+import time
 import urllib.error
 import urllib.request
 
@@ -33,21 +34,34 @@ def die(m):
     sys.exit(1)
 
 
-def api(method, path, token, body=None):
-    req = urllib.request.Request(API + path, method=method)
-    req.add_header("Authorization", "Bearer " + token)
-    req.add_header("Content-Type", "application/json")
+def api(method, path, token, body=None, attempts=4):
     data = json.dumps(body).encode() if body is not None else None
-    try:
-        with urllib.request.urlopen(req, data, timeout=20) as r:
-            j = json.loads(r.read())
-    except urllib.error.HTTPError as e:
+    j = None
+    for i in range(attempts):
+        req = urllib.request.Request(API + path, method=method)
+        req.add_header("Authorization", "Bearer " + token)
+        req.add_header("Content-Type", "application/json")
         try:
-            j = json.loads(e.read() or b"{}")
-        except Exception:
-            die(f"Cloudflare 回 HTTP {e.code}（非 JSON）")
-    except Exception as e:
-        die(f"連不上 Cloudflare API: {e}")
+            with urllib.request.urlopen(req, data, timeout=20) as r:
+                j = json.loads(r.read())
+            break
+        except urllib.error.HTTPError as e:
+            retriable = e.code == 429 or e.code >= 500
+            try:
+                j = json.loads(e.read() or b"{}")
+            except Exception:
+                j = None
+            if retriable and i < attempts - 1:
+                time.sleep(2 ** (i + 1))          # 2s, 4s, 8s
+                continue
+            if j is None:
+                die(f"Cloudflare 回 HTTP {e.code}（非 JSON）")
+            break
+        except Exception as e:
+            if i < attempts - 1:
+                time.sleep(2 ** (i + 1))
+                continue
+            die(f"連不上 Cloudflare API: {e}")
     if not j.get("success", False):
         errs = j.get("errors") or []
         msg = "; ".join(f"[{e.get('code')}] {e.get('message')}" for e in errs)
@@ -101,6 +115,17 @@ def main():
                     help="只驗證 Token 與 zone 是否存在")
     args = ap.parse_args()
 
+    if not args.check:
+        if not args.action or not args.qname:
+            die("需要 action(set/rm) 與記錄名；或用 --check 測試設定")
+        name = args.qname.rstrip(".").lower()
+        zl = args.zone.strip(".").lower()
+        if not name.startswith("_acme-challenge."):
+            die(f"拒絕操作 {name!r}：本工具只處理 _acme-challenge. 開頭的驗證記錄"
+                "（避免誤刪 SPF/DKIM 等其他 TXT）")
+        if not (name == zl or name.endswith("." + zl)):
+            die(f"記錄名 {name!r} 不在 zone {args.zone!r} 之下")
+
     token = get_token(args)
     zid = zone_id(token, args.zone)
 
@@ -108,10 +133,6 @@ def main():
         print(f"cf-dns: OK Token 有效，zone {args.zone} -> {zid}")
         return
 
-    if not args.action or not args.qname:
-        die("需要 action(set/rm) 與記錄名；或用 --check 測試設定")
-
-    name = args.qname.rstrip(".").lower()
     recs = txt_records(token, zid, name)
     if args.action == "set":
         # 避免刪除同一筆 order 的另一組 TXT（例如 *.example.com + example.com 共用同一 _acme-challenge）
